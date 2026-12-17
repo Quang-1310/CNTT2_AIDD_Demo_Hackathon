@@ -1,6 +1,9 @@
 package com.pawcare.service;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
+import com.pawcare.dto.DailyReportResponse;
+import com.pawcare.dto.KennelCapacityDto;
 import com.pawcare.dto.RescheduleLogResponse;
 import com.pawcare.dto.RescheduleRequest;
 import com.pawcare.dto.RescheduleResponse;
@@ -29,6 +32,8 @@ public class StayService {
   public static final int MAX_RESCHEDULE_COUNT = 2;
   public static final int MIN_NIGHTS = 1;
   public static final int MAX_NIGHTS = 30;
+  public static final String LOYALTY_CODE_PAW10 = "PAW10";
+  public static final int MAX_PAW10_DISCOUNT = 100_000;
 
   private final StayRepository stayRepository;
   private final RescheduleLogRepository rescheduleLogRepository;
@@ -165,6 +170,87 @@ public class StayService {
     return rescheduleLogRepository.findByStayIdOrderByIdAsc(id).stream()
         .map(RescheduleLogResponse::from)
         .toList();
+  }
+
+  @Transactional
+  public StayResponse completeStay(Long id, CompleteStayRequest request) {
+    Stay stay = findStayOrThrow(id);
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ConflictException(
+          "Only BOOKED stays can be completed. Current status: " + stay.getStatus());
+    }
+
+    String rawCode = request == null ? null : request.loyaltyCode();
+    String appliedCode = null;
+    int discount = 0;
+
+    if (rawCode != null && !rawCode.isBlank()) {
+      String trimmedCode = rawCode.trim();
+      if (!LOYALTY_CODE_PAW10.equals(trimmedCode)) {
+        throw new BadRequestException("Invalid loyaltyCode: " + trimmedCode);
+      }
+      if (stay.getNights() < 2) {
+        throw new BadRequestException(
+            "loyaltyCode PAW10 is only applicable for stays with at least 2 nights.");
+      }
+      discount = Math.min(MAX_PAW10_DISCOUNT, (int) Math.round(stay.getTotalPrice() * 0.10d));
+      appliedCode = LOYALTY_CODE_PAW10;
+    }
+
+    int finalAmount = stay.getTotalPrice() + stay.getTotalFee() - discount;
+    stay.setLoyaltyCode(appliedCode);
+    stay.setDiscount(discount);
+    stay.setFinalAmount(finalAmount);
+    stay.setStatus(StayStatus.COMPLETED);
+
+    return StayResponse.from(stayRepository.save(stay));
+  }
+
+  @Transactional(readOnly = true)
+  public DailyReportResponse getDailyReport(String dateRaw) {
+    LocalDate reportDate = DateUtils.parseStrictDate(dateRaw, "date");
+
+    KennelCapacityDto smallCapacity = buildCapacityDto(reportDate, KennelType.SMALL);
+    KennelCapacityDto largeCapacity = buildCapacityDto(reportDate, KennelType.LARGE);
+
+    List<Stay> completedStays =
+        stayRepository.findByCheckInDateAndStatus(reportDate, StayStatus.COMPLETED);
+
+    int grossRevenue = 0;
+    int totalRescheduleFee = 0;
+    int totalDiscount = 0;
+    int netRevenue = 0;
+
+    for (Stay stay : completedStays) {
+      int price = stay.getTotalPrice();
+      int fee = stay.getTotalFee();
+      int disc = stay.getDiscount();
+      int net = stay.getFinalAmount() != null ? stay.getFinalAmount() : (price + fee - disc);
+
+      grossRevenue += price;
+      totalRescheduleFee += fee;
+      totalDiscount += disc;
+      netRevenue += net;
+    }
+
+    return new DailyReportResponse(
+        reportDate,
+        smallCapacity,
+        largeCapacity,
+        completedStays.size(),
+        grossRevenue,
+        totalRescheduleFee,
+        totalDiscount,
+        netRevenue);
+  }
+
+  private KennelCapacityDto buildCapacityDto(LocalDate date, KennelType kennelType) {
+    int used =
+        Math.toIntExact(
+            stayRepository.countByCheckInDateAndKennelTypeAndStatus(
+                date, kennelType, StayStatus.BOOKED));
+    int available = Math.max(0, MAX_DAILY_CAPACITY_PER_KENNEL - used);
+    return new KennelCapacityDto(used, available, MAX_DAILY_CAPACITY_PER_KENNEL);
   }
 
   private Stay findStayOrThrow(Long id) {

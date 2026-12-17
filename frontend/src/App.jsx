@@ -15,6 +15,7 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState("");
   const [petNameFilter, setPetNameFilter] = useState("");
   const [reportDate, setReportDate] = useState("2026-12-26");
+  const [dailyReport, setDailyReport] = useState(null);
   const [banner, setBanner] = useState(null);
   const [loading, setLoading] = useState(false);
 
@@ -22,6 +23,9 @@ export default function App() {
   const [newCheckInDate, setNewCheckInDate] = useState("");
   const [historyStay, setHistoryStay] = useState(null);
   const [rescheduleHistory, setRescheduleHistory] = useState([]);
+
+  const [completeTarget, setCompleteTarget] = useState(null);
+  const [loyaltyCode, setLoyaltyCode] = useState("");
 
   async function fetchStays(petName = petNameFilter, status = statusFilter) {
     setLoading(true);
@@ -48,12 +52,32 @@ export default function App() {
     }
   }
 
+  async function fetchDailyReport(date = reportDate, silent = false) {
+    if (!silent) {
+      setBanner(null);
+    }
+    try {
+      const res = await fetch(`/api/reports/daily?date=${encodeURIComponent(date)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Không thể tải báo cáo theo ngày." });
+        return;
+      }
+      setDailyReport(data);
+    } catch {
+      if (!silent) {
+        setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi tải báo cáo ngày." });
+      }
+    }
+  }
+
   useEffect(() => {
     fetch("/api/health")
       .then((res) => res.json())
       .then((data) => setToday(data.today || "2026-12-20"))
       .catch(() => setBanner({ type: "err", text: "Chưa kết nối được Backend tại cổng 8080." }));
     fetchStays("", "");
+    fetchDailyReport("2026-12-26", true);
   }, []);
 
   async function handleCreateStay(e) {
@@ -82,6 +106,7 @@ export default function App() {
       });
       setForm(INITIAL_FORM);
       await fetchStays();
+      await fetchDailyReport(reportDate, true);
     } catch {
       setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi tạo đơn." });
     }
@@ -100,7 +125,11 @@ export default function App() {
       if (rescheduleTarget?.id === id) {
         setRescheduleTarget(null);
       }
+      if (completeTarget?.id === id) {
+        setCompleteTarget(null);
+      }
       await fetchStays();
+      await fetchDailyReport(reportDate, true);
     } catch {
       setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi huỷ đơn." });
     }
@@ -108,6 +137,7 @@ export default function App() {
 
   function openReschedulePanel(stay) {
     setBanner(null);
+    setCompleteTarget(null);
     setRescheduleTarget(stay);
     setNewCheckInDate(stay.checkInDate);
   }
@@ -137,8 +167,46 @@ export default function App() {
       setHistoryStay(data.stay);
       setRescheduleHistory(data.history || []);
       await fetchStays();
+      await fetchDailyReport(reportDate, true);
     } catch {
       setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi đổi ngày nhận chuồng." });
+    }
+  }
+
+  function openCompletePanel(stay) {
+    setBanner(null);
+    setRescheduleTarget(null);
+    setCompleteTarget(stay);
+    setLoyaltyCode("");
+  }
+
+  async function handleCompleteSubmit(e) {
+    e.preventDefault();
+    if (!completeTarget) {
+      return;
+    }
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/stays/${completeTarget.id}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ loyaltyCode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Hoàn tất đơn thất bại." });
+        return;
+      }
+      setBanner({
+        type: "ok",
+        text: `Đã hoàn tất đơn #${data.id} (${data.petName}). Giảm giá: ${(data.discount || 0).toLocaleString("vi-VN")} VND | Thực thu: ${(data.finalAmount || 0).toLocaleString("vi-VN")} VND.`,
+      });
+      setCompleteTarget(null);
+      setLoyaltyCode("");
+      await fetchStays();
+      await fetchDailyReport(reportDate, true);
+    } catch {
+      setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi hoàn tất đơn." });
     }
   }
 
@@ -156,13 +224,6 @@ export default function App() {
     } catch {
       setBanner({ type: "err", text: "Lỗi kết nối tới Backend khi tải lịch sử đổi lịch." });
     }
-  }
-
-  function notifyNotConnected(featureName) {
-    setBanner({
-      type: "err",
-      text: `Chức năng "${featureName}" chưa được cài đặt và ghép nối API.`,
-    });
   }
 
   return (
@@ -243,6 +304,8 @@ export default function App() {
               <th>Tổng tiền</th>
               <th>Phí đổi</th>
               <th>Số lần đổi</th>
+              <th>Giảm giá</th>
+              <th>Thực thu</th>
               <th>Trạng thái</th>
               <th>Thao tác</th>
             </tr>
@@ -250,7 +313,7 @@ export default function App() {
           <tbody>
             {stays.length === 0 ? (
               <tr>
-                <td colSpan="11">Không có đơn lưu trú phù hợp.</td>
+                <td colSpan="13">Không có đơn lưu trú phù hợp.</td>
               </tr>
             ) : (
               stays.map((stay) => (
@@ -264,6 +327,8 @@ export default function App() {
                   <td>{stay.totalPrice}</td>
                   <td>{stay.totalFee || 0}</td>
                   <td>{stay.rescheduleCount || 0}</td>
+                  <td>{stay.discount || 0}</td>
+                  <td>{stay.finalAmount ?? "-"}</td>
                   <td>{stay.status}</td>
                   <td>
                     {stay.status === "BOOKED" && (
@@ -274,6 +339,13 @@ export default function App() {
                           onClick={() => openReschedulePanel(stay)}
                         >
                           Đổi lịch
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => openCompletePanel(stay)}
+                        >
+                          Hoàn tất
                         </button>
                         <button
                           type="button"
@@ -327,6 +399,33 @@ export default function App() {
         </div>
       )}
 
+      {completeTarget && (
+        <div className="card">
+          <h3>
+            Hoàn tất đơn & thanh toán – Đơn #{completeTarget.id} ({completeTarget.petName})
+          </h3>
+          <p className="meta">
+            Số đêm: {completeTarget.nights} | Tiền gốc: {completeTarget.totalPrice} VND | Phí đổi
+            lịch: {completeTarget.totalFee || 0} VND
+          </p>
+          <form className="filter-row" onSubmit={handleCompleteSubmit}>
+            <input
+              placeholder="Mã ưu đãi (tuỳ chọn, VD: PAW10)"
+              value={loyaltyCode}
+              onChange={(e) => setLoyaltyCode(e.target.value)}
+            />
+            <button type="submit">Xác nhận hoàn tất</button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setCompleteTarget(null)}
+            >
+              Đóng
+            </button>
+          </form>
+        </div>
+      )}
+
       {historyStay && (
         <div className="card">
           <h3>
@@ -372,10 +471,60 @@ export default function App() {
         <h3>Báo cáo công suất và doanh thu theo ngày</h3>
         <div className="filter-row">
           <input type="date" value={reportDate} onChange={(e) => setReportDate(e.target.value)} />
-          <button type="button" onClick={() => notifyNotConnected("Báo cáo ngày")}>
+          <button type="button" onClick={() => fetchDailyReport(reportDate)}>
             Xem báo cáo
           </button>
         </div>
+
+        {dailyReport && (
+          <div>
+            <p className="meta">Ngày báo cáo: {dailyReport.date}</p>
+            <table>
+              <thead>
+                <tr>
+                  <th>Chỉ số</th>
+                  <th>Giá trị</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Công suất chuồng SMALL (BOOKED)</td>
+                  <td>
+                    Đã dùng {dailyReport.smallCapacity.used} / {dailyReport.smallCapacity.capacity}{" "}
+                    (Còn trống {dailyReport.smallCapacity.available})
+                  </td>
+                </tr>
+                <tr>
+                  <td>Công suất chuồng LARGE (BOOKED)</td>
+                  <td>
+                    Đã dùng {dailyReport.largeCapacity.used} / {dailyReport.largeCapacity.capacity}{" "}
+                    (Còn trống {dailyReport.largeCapacity.available})
+                  </td>
+                </tr>
+                <tr>
+                  <td>Số đơn COMPLETED (ngày nhận {dailyReport.date})</td>
+                  <td>{dailyReport.completedCount}</td>
+                </tr>
+                <tr>
+                  <td>Doanh thu gốc (tổng totalPrice)</td>
+                  <td>{dailyReport.grossRevenue.toLocaleString("vi-VN")} VND</td>
+                </tr>
+                <tr>
+                  <td>Tổng phí đổi lịch (tổng totalFee)</td>
+                  <td>{dailyReport.totalRescheduleFee.toLocaleString("vi-VN")} VND</td>
+                </tr>
+                <tr>
+                  <td>Tổng giảm giá (tổng discount)</td>
+                  <td>{dailyReport.totalDiscount.toLocaleString("vi-VN")} VND</td>
+                </tr>
+                <tr>
+                  <td>Doanh thu thực thu (tổng finalAmount)</td>
+                  <td>{dailyReport.netRevenue.toLocaleString("vi-VN")} VND</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

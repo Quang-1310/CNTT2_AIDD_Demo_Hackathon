@@ -6,7 +6,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
+import com.pawcare.dto.DailyReportResponse;
 import com.pawcare.dto.RescheduleLogResponse;
 import com.pawcare.dto.RescheduleRequest;
 import com.pawcare.dto.RescheduleResponse;
@@ -243,5 +245,82 @@ class StayServiceTest {
     when(rescheduleLogRepository.findByStayIdOrderByIdAsc(1L)).thenReturn(List.of());
     List<RescheduleLogResponse> emptyHistory = stayService.getRescheduleHistory(1L);
     assertEquals(0, emptyHistory.size());
+  }
+
+  @Test
+  void completeStay_appliesPaw10CapAndBlocksSubsequentMutations() {
+    // Stay #2: 600_000, 3 nights, totalFee = 90_000 -> PAW10 discount = 60_000 -> final = 630_000
+    Stay bong = buildStay(2L, "Bong", KennelType.SMALL, LocalDate.of(2026, 12, 29), 3, 600_000, StayStatus.BOOKED);
+    bong.setTotalFee(90_000);
+    when(stayRepository.findById(2L)).thenReturn(Optional.of(bong));
+    when(stayRepository.save(any(Stay.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    StayResponse completed = stayService.completeStay(2L, new CompleteStayRequest("PAW10"));
+    assertEquals(StayStatus.COMPLETED, completed.status());
+    assertEquals("PAW10", completed.loyaltyCode());
+    assertEquals(60_000, completed.discount());
+    assertEquals(630_000, completed.finalAmount());
+
+    // After COMPLETED, cancel/reschedule/complete again -> 409
+    assertThrows(ConflictException.class, () -> stayService.cancelStay(2L));
+    assertThrows(ConflictException.class, () -> stayService.rescheduleStay(2L, new RescheduleRequest("2026-12-30")));
+    assertThrows(ConflictException.class, () -> stayService.completeStay(2L, null));
+
+    // Cap at 100_000 VND (e.g. LARGE 6 nights = 1_500_000 -> 10% = 150_000 capped to 100_000)
+    Stay bigStay = buildStay(10L, "Big", KennelType.LARGE, LocalDate.of(2026, 12, 25), 6, 1_500_000, StayStatus.BOOKED);
+    when(stayRepository.findById(10L)).thenReturn(Optional.of(bigStay));
+    StayResponse bigCompleted = stayService.completeStay(10L, new CompleteStayRequest("PAW10"));
+    assertEquals(100_000, bigCompleted.discount());
+    assertEquals(1_400_000, bigCompleted.finalAmount());
+  }
+
+  @Test
+  void completeStay_rejectsInvalidCodesAndShortStays() {
+    Stay oneNight = buildStay(6L, "Su", KennelType.SMALL, LocalDate.of(2026, 12, 26), 1, 200_000, StayStatus.BOOKED);
+    when(stayRepository.findById(6L)).thenReturn(Optional.of(oneNight));
+
+    assertThrows(BadRequestException.class, () -> stayService.completeStay(6L, new CompleteStayRequest("PAW10")));
+    assertThrows(BadRequestException.class, () -> stayService.completeStay(6L, new CompleteStayRequest("VIP20")));
+
+    // Completing 1-night stay without loyalty code succeeds with 0 discount
+    when(stayRepository.save(any(Stay.class))).thenAnswer(inv -> inv.getArgument(0));
+    StayResponse noCode = stayService.completeStay(6L, new CompleteStayRequest(""));
+    assertEquals(0, noCode.discount());
+    assertEquals(200_000, noCode.finalAmount());
+  }
+
+  @Test
+  void getDailyReport_aggregatesCapacityAndCompletedRevenue() {
+    LocalDate date = LocalDate.of(2026, 12, 26);
+    when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(date, KennelType.SMALL, StayStatus.BOOKED))
+        .thenReturn(4L);
+    when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(date, KennelType.LARGE, StayStatus.BOOKED))
+        .thenReturn(1L);
+
+    Stay completed1 = buildStay(2L, "Bong", KennelType.SMALL, date, 3, 600_000, StayStatus.COMPLETED);
+    completed1.setTotalFee(90_000);
+    completed1.setDiscount(60_000);
+    completed1.setFinalAmount(630_000);
+
+    // Pre-seeded COMPLETED stay where finalAmount might initially be null
+    Stay completed2 = buildStay(5L, "Max", KennelType.LARGE, date, 2, 500_000, StayStatus.COMPLETED);
+    completed2.setFinalAmount(null);
+
+    when(stayRepository.findByCheckInDateAndStatus(date, StayStatus.COMPLETED))
+        .thenReturn(List.of(completed1, completed2));
+
+    DailyReportResponse report = stayService.getDailyReport("2026-12-26");
+    assertEquals(4, report.smallCapacity().used());
+    assertEquals(0, report.smallCapacity().available());
+    assertEquals(1, report.largeCapacity().used());
+    assertEquals(3, report.largeCapacity().available());
+    assertEquals(2, report.completedCount());
+    assertEquals(1_100_000, report.grossRevenue());
+    assertEquals(90_000, report.totalRescheduleFee());
+    assertEquals(60_000, report.totalDiscount());
+    assertEquals(1_130_000, report.netRevenue());
+
+    assertThrows(BadRequestException.class, () -> stayService.getDailyReport(null));
+    assertThrows(BadRequestException.class, () -> stayService.getDailyReport("2026-02-31"));
   }
 }
